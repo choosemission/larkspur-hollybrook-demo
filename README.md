@@ -301,3 +301,7 @@ Then point the surfaces at those paths:
 ./point-surfaces.sh https://<site>/larkspur/booking-mcp https://<site>/larkspur/front-desk \
                     https://<site>/hollybrook/stock-mcp https://<site>/hollybrook/pharmacy
 ```
+
+## License
+
+[Apache 2.0](LICENSE)
