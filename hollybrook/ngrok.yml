@@ -1,0 +1,6 @@
+version: 3
+agent:
+  web_addr: localhost:4042
+tunnels:
+  stock: {proto: http, addr: 8011, host_header: rewrite}
+  pharmacy: {proto: http, addr: 8012, host_header: rewrite}

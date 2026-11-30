@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+schedule.json
+stock.json
+reception.env

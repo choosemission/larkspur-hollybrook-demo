@@ -1,0 +1,43 @@
+# Hollybrook Pharmacy (gateway B): stock MCP, pharmacy agent.
+# Variables come from hollybrook/.env (see .env.example), each service getting only the ones it needs. Ports are
+# bound to localhost: callers reach the servers through ngrok and the gateway, and each server refuses
+# a caller without its key. The network is hollybrook's alone; the other organisation is reached through the gateways.
+x-health: &health
+  interval: 10s
+  timeout: 3s
+  retries: 3
+
+services:
+  stock:
+    build: .
+    networks: [hollybrook]
+    command: python stock_server.py
+    environment:
+      STOCK_PORT: 8011
+      HOLLYBROOK_STOCK: /data/stock.json
+      STOCK_TARGET_KEY: ${STOCK_TARGET_KEY:?}
+    volumes: [hollybrook-data:/data]
+    ports: ["127.0.0.1:8011:8011"]
+    healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8011/healthz')"]}
+
+  pharmacy:
+    build: .
+    networks: [hollybrook]
+    command: python pharmacy_agent.py
+    environment:
+      PHARMACY_PORT: 8012
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:?}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?}
+      MODEL: ${MODEL:-claude-sonnet-5-5}
+      PHARMACY_URL: ${PHARMACY_URL:?}
+      STOCK_MCP_URL: ${STOCK_MCP_URL:?}
+      STOCK_CALLER_KEY: ${STOCK_CALLER_KEY:?}
+      PHARMACY_TARGET_KEY: ${PHARMACY_TARGET_KEY:?}
+    ports: ["127.0.0.1:8012:8012"]
+    healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8012/healthz')"]}
+
+networks:
+  hollybrook:
+
+volumes:
+  hollybrook-data:

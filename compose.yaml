@@ -1,0 +1,6 @@
+# Two organisations, each with its own compose file, .env, image and network. They share no network;
+# calls between them go through both gateways. (Same host, so the keys, not the networks, are the lock.)
+# No root .env: compose would let it override both organisations' files.
+include:
+  - {path: larkspur/compose.yaml, env_file: larkspur/.env}
+  - {path: hollybrook/compose.yaml, env_file: hollybrook/.env}

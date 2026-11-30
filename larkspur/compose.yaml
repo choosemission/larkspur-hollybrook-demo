@@ -1,0 +1,64 @@
+# Larkspur Health (gateway A): booking MCP, front desk, reception.
+# Variables come from larkspur/.env (see .env.example), each service getting only the ones it needs. Ports are
+# bound to localhost: callers reach the servers through ngrok and the gateway, and each server refuses
+# a caller without its key. The network is larkspur's alone; the other organisation is reached through the gateways.
+x-health: &health
+  interval: 10s
+  timeout: 3s
+  retries: 3
+
+services:
+  booking:
+    build: .
+    networks: [larkspur]
+    command: python booking_server.py
+    environment:
+      BOOKING_PORT: 8001
+      LARKSPUR_SCHEDULE: /data/schedule.json
+      BOOKING_TARGET_KEY: ${BOOKING_TARGET_KEY:?}
+    volumes: [larkspur-data:/data]
+    ports: ["127.0.0.1:8001:8001"]
+    healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')"]}
+
+  front-desk:
+    build: .
+    networks: [larkspur]
+    command: python front_desk.py
+    environment:
+      FRONT_DESK_PORT: 8002
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:?}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?}
+      MODEL: ${MODEL:-claude-sonnet-5-5}
+      FRONT_DESK_URL: ${FRONT_DESK_URL:?}
+      BOOKING_MCP_URL: ${BOOKING_MCP_URL:?}
+      BOOKING_CALLER_KEY: ${BOOKING_CALLER_KEY:?}
+      FRONT_DESK_TARGET_KEY: ${FRONT_DESK_TARGET_KEY:?}
+      PHARMACY_A2A_URL: ${PHARMACY_A2A_URL:?}
+    ports: ["127.0.0.1:8002:8002"]
+    healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/healthz')"]}
+
+  reception:
+    build: .
+    networks: [larkspur]
+    command: python reception.py
+    environment:
+      RECEPTION_PORT: 8003
+      RECEPTION_BASE_URL: ${RECEPTION_BASE_URL:-http://localhost:8003}
+      OIDC_ISSUER: ${OIDC_ISSUER:-https://idp.agentlab.choosemission.com/realms/mission-agent-lab}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-larkspur-reception}
+      FRONT_DESK_URL: ${FRONT_DESK_URL:?}
+      BOOKING_MCP_URL: ${BOOKING_MCP_URL:?}
+      HOLLYBROOK_URL: ${HOLLYBROOK_URL:?}
+      BOOKING_SERVER_URL: ${BOOKING_SERVER_URL:-}
+      AUDIT_A_URL: ${AUDIT_A_URL:?}
+      AUDIT_A_TOKEN: ${AUDIT_A_TOKEN:?}
+      AUDIT_B_URL: ${AUDIT_B_URL:?}
+      AUDIT_B_TOKEN: ${AUDIT_B_TOKEN:?}
+    ports: ["127.0.0.1:8003:8003"]
+    healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]}
+
+networks:
+  larkspur:
+
+volumes:
+  larkspur-data:

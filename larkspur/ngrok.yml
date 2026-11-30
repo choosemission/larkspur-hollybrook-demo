@@ -1,0 +1,6 @@
+version: 3
+agent:
+  web_addr: localhost:4041
+tunnels:
+  booking: {proto: http, addr: 8001, host_header: rewrite}
+  frontdesk: {proto: http, addr: 8002, host_header: rewrite}
