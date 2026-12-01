@@ -54,6 +54,9 @@ services:
       AUDIT_A_TOKEN: ${AUDIT_A_TOKEN:?}
       AUDIT_B_URL: ${AUDIT_B_URL:?}
       AUDIT_B_TOKEN: ${AUDIT_B_TOKEN:?}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:?}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?}
+      MODEL: ${MODEL:-claude-sonnet-5-5}
     ports: ["127.0.0.1:8003:8003"]
     healthcheck: {<<: *health, test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]}
 

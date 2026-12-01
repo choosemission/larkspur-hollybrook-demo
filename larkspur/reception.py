@@ -15,6 +15,7 @@ Environment:
   RECEPTION_PORT   default 8003
   RECEPTION_BASE_URL  default http://localhost:<port>; the IdP redirect URI is <base>/callback
   AUDIT_A_URL/TOKEN, AUDIT_B_URL/TOKEN  gateway URLs + audit.view-only tokens (the "Under the hood" panel)
+  OPENAI_BASE_URL, OPENAI_API_KEY, MODEL  the model that writes the panel's summary; without a key the panel shows steps only
 """
 
 import asyncio
@@ -22,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -31,9 +33,10 @@ from urllib.parse import urlencode
 
 import httpx2
 import uvicorn
+from openai import AsyncOpenAI, OpenAIError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 ISSUER = os.environ.get("OIDC_ISSUER", "https://idp.agentlab.choosemission.com/realms/mission-agent-lab").rstrip("/")
@@ -136,13 +139,20 @@ MCP_CHANNELS = {"A": "Larkspur Booking MCP", "B": "Hollybrook Stock MCP"}
 NOISE = {"identity_binding_failed"}  # logged on every A call with no agent-identity extension; not a failure
 
 
+# One client, kept open: an audit read takes about 0.3 s on an open connection and 1.5 s on a new one.
+audit_http = httpx2.AsyncClient(timeout=20, limits=httpx2.Limits(keepalive_expiry=60))
+
+
 async def audit(gw: str, **params) -> list[dict]:
     g = GATEWAYS[gw]
     if not g["token"]:
         return []
-    async with httpx2.AsyncClient(timeout=20) as http:
-        r = await http.get(f"{g['url']}/api/v1/audit", params={"limit": 100, **params},
-                           headers={"Authorization": f"Bearer {g['token']}"})
+    ask = lambda: audit_http.get(f"{g['url']}/api/v1/audit", params={"limit": 100, **params},
+                                 headers={"Authorization": f"Bearer {g['token']}"})
+    try:
+        r = await ask()
+    except (httpx2.RemoteProtocolError, httpx2.ReadError):  # the gateway closed an idle connection: ask on a new one
+        r = await ask()
     r.raise_for_status()
     return [dict(e, gateway=gw) for e in r.json().get("events", [])]
 
@@ -154,6 +164,18 @@ def category(e: dict) -> str:
 
 def short(did: str | None) -> str:
     return f"{did[:22]}…{did[-8:]}" if did and len(did) > 34 else (did or "none")
+
+
+# What a step lets happen next: the page's status line while the front desk works.
+DOING = {
+    "request_path": "The Front Desk agent has your message…",
+    "Larkspur Booking MCP": "The Front Desk agent is using the booking server…",
+    "transit_point": "Crossing to Hollybrook through the transit point…",
+    "request_path_fabric_received": "Hollybrook's gateway is checking the request…",
+    "Hollybrook Pharmacy": "Hollybrook's Pharmacy agent is working…",
+    "Hollybrook Stock MCP": "The Pharmacy agent is using the stock server…",
+    "response_path_fabric_backend_agent": "Hollybrook answered; back with the Front Desk agent…",
+}
 
 
 def narrate(e: dict) -> dict:
@@ -174,6 +196,9 @@ def narrate(e: dict) -> dict:
         title = f"{channel}: arrived over G2G, identity verified"
         text = (f"Hollybrook's gateway verified the proof: on behalf of {caller.get('sub')}, issued by "
                 f"{short(caller.get('iss'))} (Larkspur's gateway), from agent {short(e.get('agent_did'))}.")
+    elif cat == "vp_injected" and detail == "response_path_fabric_backend_agent":
+        title = f"{channel}: reply signed on its way back"
+        text = "Hollybrook's gateway attached its signed credential saying which agent answered."
     elif cat == "policy_decision":
         p = ev["policy_decision"]
         ok = p.get("decision") == "allow"
@@ -188,7 +213,8 @@ def narrate(e: dict) -> dict:
         a = ev["auth_failed"]
         ok, title = False, f"{channel}: refused at the door"
         text = f"{a.get('reason')} ({a.get('scheme')}). The request never reached the server."
-    return {"time": e.get("timestamp", "")[11:23], "org": org, "ok": ok, "title": title, "text": text,
+    doing = DOING.get(detail if cat == "vp_injected" else channel) if ok else "A gateway refused a step…"
+    return {"time": e.get("timestamp", "")[11:23], "doing": doing, "org": org, "ok": ok, "title": title, "text": text,
             "raw": {k: v for k, v in e.items() if k != "gateway"}}
 
 
@@ -214,21 +240,131 @@ def steps(events: list[dict]) -> list[dict]:
     return out
 
 
-async def turn_events(trace: str | None, sub: str, since: str, until: str) -> list[dict]:
-    """A turn = its Front Desk trace on both gateways + MCP calls on either gateway inside the turn's window.
+async def turn_events(turn: dict, sub: str) -> list[dict]:
+    """A turn = its Front Desk trace on both gateways + MCP calls on either gateway inside the turn's window, which
+    is still open ("until" None) while the front desk works.
     ponytail: MCP calls have their own trace and no caller identity, so concurrent participants' MCP calls
     can land in each other's window; upgrade = Front Desk logs its MCP calls against the turn."""
-    if not trace:  # no trace header: take A's newest Front Desk request from this receptionist in the window
-        for e in await audit("A", filter=sub):
-            if since <= e.get("timestamp", "") <= until and e.get("detail") == "request_path":
-                trace = e.get("trace_id")
-                break
-    found = []
-    for gw in GATEWAYS:
-        if trace:
-            found += await audit(gw, filter=trace)
-        found += [e for e in await audit(gw, filter=MCP_CHANNELS[gw]) if since <= e.get("timestamp", "") <= until]
-    return found
+    since, until = turn["since"], turn["until"] or now()
+
+    async def mcp(gw: str) -> list[dict]:
+        return [e for e in await audit(gw, filter=MCP_CHANNELS[gw]) if since <= e.get("timestamp", "") <= until]
+
+    async def traced() -> list[dict]:
+        if not turn["trace_id"]:  # no trace header: take A's newest Front Desk request from this receptionist in the window
+            turn["trace_id"] = next((e.get("trace_id") for e in await audit("A", filter=sub)
+                                     if since <= e.get("timestamp", "") <= until and e.get("detail") == "request_path"), None)
+        if not turn["trace_id"]:
+            return []
+        return sum(await asyncio.gather(*(audit(gw, filter=turn["trace_id"]) for gw in GATEWAYS)), [])
+
+    return sum(await asyncio.gather(traced(), *(mcp(gw) for gw in GATEWAYS)), [])
+
+
+# The summary's source: one fixed note per kind of event, naming who acted. No ids, no message text, so nothing
+# about the person leaves here, and the model only has to write the notes up.
+FACTS = {
+    "request_path": "chat page -> Larkspur's gateway, at the Front Desk access point: the message. Larkspur's gateway: verified the receptionist's sign-in token, passed the message to the Front Desk agent with a signed proof of who the receptionist is.",
+    "transit_point": "Front Desk agent -> Larkspur's gateway, at the transit point: request for Hollybrook. Larkspur's gateway: signed a proof tying the request to the receptionist, sent it across the gateway-to-gateway (G2G) connection.",
+    "request_path_fabric_received": "Hollybrook's gateway, at the Hollybrook Pharmacy access point: received the request, verified the signed proof.",
+    "Hollybrook Pharmacy": "Hollybrook's gateway: its Larkspur-only policy allowed the request, passed to the Pharmacy agent.",
+    "Larkspur Booking MCP": "Front Desk agent -> Larkspur's gateway, at the Booking MCP access point. Larkspur's gateway: checked the agent's own key, added the booking server's key, forwarded to the booking server.",
+    "Hollybrook Stock MCP": "Pharmacy agent -> Hollybrook's gateway, at the Stock MCP access point. Hollybrook's gateway: checked the agent's own key, added the stock server's key, forwarded to the stock server.",
+    "response_path_fabric_backend_agent": "Hollybrook's gateway: attached a signed credential to the Pharmacy agent's reply, saying which agent answered.",
+}
+SUMMARY_PROMPT = """You are telling a developer the story of a message sent in a demo. Turn the notes into one flowing
+paragraph, past tense, at most 130 words, starting "The message was sent from the chat page to". Write in the third person
+throughout: never "you" or "your". The notes are in order; write full, varied sentences in your own words, joining
+related notes, never copying them. In a note "X -> Y", X made the call. Who did what must not change: agents call, gateways
+check, sign and forward. Keep the names of access points, the transit point, agents and servers. Cover every
+note, each exactly once. Use only the notes: they do
+not say which tools were called, what was asked or what came of it. Plain text, no markdown."""
+# Only sent when there are repeats: told about them anyway, the model sometimes makes one up.
+REPEATS = {
+    "notes happened": " Notes marked as happening several times did: tell them once and say how many times.",
+    ", again, with": " Where a note says a call was made again, say so, without explaining its checks a second time.",
+}
+
+
+def prompt_for(lines: list[str]) -> str:
+    return SUMMARY_PROMPT + "".join(rule for mark, rule in REPEATS.items() if any(mark in line for line in lines))
+
+
+def again(notes: list[str]) -> list[str]:
+    """A note seen before becomes a short one: told in full twice, the model drops the second."""
+    return [n if n not in notes[:i] else n.split(". ")[0].rstrip(".") + ", again, with the same checks." for i, n in enumerate(notes)]
+
+
+def facts(events: list[dict]) -> list[str]:
+    """What a turn's events say, in order, repeats folded. Empty if the turn can't be told as a success."""
+    ordered = sorted({e.get("event_id"): e for e in events if category(e) not in NOISE}.values(), key=lambda e: e.get("timestamp", ""))
+    if not all(narrate(e)["ok"] for e in ordered) or not any(e.get("detail") == "request_path" for e in ordered):
+        return []
+    crossed = any(e.get("detail") == "request_path_fabric_received" for e in ordered)
+    out = []
+    for e in ordered:
+        line = FACTS.get(e.get("detail") if category(e) == "vp_injected" else e.get("channel_name"))
+        if e.get("channel_name") == MCP_CHANNELS["B"] and not crossed:
+            continue  # this turn never reached Hollybrook: another participant's call, inside this one's window
+        if line and (not out or out[-1] != line):  # one MCP session is several requests
+            out.append(line)
+    for size in range(len(out) // 2, 1, -1):  # the pharmacy leg often runs more than once (check, then reserve)
+        for i in range(len(out) - 2 * size + 1):
+            n = 1
+            while out[i:i + size] == out[i + n * size:i + (n + 1) * size]:
+                n += 1
+            if n > 1:
+                out = out[:i] + [f"These {size} notes happened {n} times: " + " ".join(out[i:i + size])] + out[i + n * size:]
+                return again(out)
+    return again(out)
+
+
+DONE = "\0"  # ends a summary that finished; the page drops one that stops short of it
+
+
+async def summarise(lines: list[str], turn: dict):
+    """Stream the paragraph, then DONE; keep it on the turn so it is paid for once."""
+    # Reasoning off: it takes ~25 s instead of ~4 s and joins sentences no better. The switch is OpenRouter's own;
+    # other endpoints may refuse it, so they are not sent it.
+    off = {"reasoning": {"enabled": False}} if "openrouter.ai" in os.environ.get("OPENAI_BASE_URL", "") else None
+    text, finish = "", None
+    try:
+        async with AsyncOpenAI(timeout=20, max_retries=0) as llm:
+            async for chunk in await llm.chat.completions.create(
+                    model=os.environ.get("MODEL", "claude-sonnet-5-5"), max_tokens=500, extra_body=off, stream=True,
+                    messages=[{"role": "system", "content": prompt_for(lines)}, {"role": "user", "content": "\n".join(lines)}]):
+                if chunk.choices:
+                    finish = chunk.choices[0].finish_reason or finish
+                    if piece := (chunk.choices[0].delta.content or "").replace(DONE, ""):
+                        text += piece
+                        yield piece
+    except (OpenAIError, httpx2.HTTPError) as e:  # a stream cut half-way raises the HTTP client's own error
+        print("summary failed:", repr(e)[:300], flush=True)
+        return
+    if finish != "stop" or not text.strip():
+        print("summary incomplete:", finish, flush=True)
+        return
+    turn["summary"] = text
+    yield DONE
+
+
+async def summary_view(request: Request):
+    """A paragraph for a turn the front desk answered, streamed; 204 if it failed or was refused."""
+    s = signed_in(request)
+    if not s:
+        return JSONResponse({"error": "signed out"}, status_code=401)
+    turn = s.get("turns", {}).get(request.query_params.get("turn", ""))
+    if not turn:
+        return JSONResponse({"error": "unknown turn"}, status_code=404)
+    if turn.get("summary"):
+        return PlainTextResponse(turn["summary"] + DONE)
+    lines = []
+    if turn.get("ok"):
+        try:
+            lines = facts(await turn_events(turn, claims(s["token"]).get("sub", "")))
+        except httpx2.HTTPError as e:
+            print("summary: audit read failed:", repr(e)[:300], flush=True)
+    return StreamingResponse(summarise(lines, turn), media_type="text/plain") if lines else Response(status_code=204)
 
 
 async def trace_view(request: Request):
@@ -240,7 +376,7 @@ async def trace_view(request: Request):
         return JSONResponse({"error": "unknown turn"}, status_code=404)
     sub = claims(s["token"]).get("sub", "")
     try:
-        events = await turn_events(turn["trace_id"], sub, turn["since"], turn["until"])
+        events = await turn_events(turn, sub)
     except httpx2.HTTPError as e:
         return JSONResponse({"error": f"audit read failed: {e}"}, status_code=502)
     return JSONResponse({"steps": [dict(x, text=x["text"].replace(sub, f"{sub} (you)")) if sub else x for x in steps(events)]})
@@ -250,29 +386,37 @@ async def send(request: Request):
     s = signed_in(request)
     if not s:
         return JSONResponse({"error": "signed out", "login": "/login"}, status_code=401)
-    text = (await request.json()).get("text", "").strip()
+    asked = await request.json()
+    text, turn_id = asked.get("text", "").strip(), str(asked.get("turn", ""))
     if not text:
         return JSONResponse({"error": "empty message"}, status_code=400)
+    # The page picks the turn's id, so it can read the turn's audit trail while this call is still waiting.
+    turns = s.setdefault("turns", {})
+    if not re.fullmatch("[0-9a-f]{32}", turn_id) or turn_id in turns:
+        return JSONResponse({"error": "bad turn id"}, status_code=400)
     body = {
         "jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "SendMessage",
         "params": {"message": {"messageId": uuid.uuid4().hex, "contextId": s["context_id"], "role": "ROLE_USER", "parts": [{"text": text}]}},
     }
-    since = now()
-    async with httpx2.AsyncClient(timeout=200) as http:  # the front desk's own timeout is 180 s
-        r = await http.post(FRONT_DESK_URL, json=body, headers={"A2A-Version": "1.0", "Authorization": f"Bearer {s['token']}"})
-    turn = {"trace_id": r.headers.get("x-gateway-trace-id"), "since": since, "until": now()}
-    turn_id = uuid.uuid4().hex
-    s.setdefault("turns", {})[turn_id] = turn
-    turn = {"turn": turn_id, "trace_id": turn["trace_id"]}
+    stored = turns[turn_id] = {"trace_id": None, "since": now(), "until": None}
+    try:
+        async with httpx2.AsyncClient(timeout=200) as http:  # the front desk's own timeout is 180 s
+            r = await http.post(FRONT_DESK_URL, json=body, headers={"A2A-Version": "1.0", "Authorization": f"Bearer {s['token']}"})
+    except httpx2.HTTPError as e:
+        return JSONResponse({"error": f"front desk did not answer: {e!r}"}, status_code=502)
+    finally:
+        stored["until"] = now()
+    stored["trace_id"] = r.headers.get("x-gateway-trace-id") or stored["trace_id"]
     if r.status_code != 200:
-        return JSONResponse({"error": f"front desk answered {r.status_code}: {r.text[:300]}", **turn}, status_code=502)
+        return JSONResponse({"error": f"front desk answered {r.status_code}: {r.text[:300]}"}, status_code=502)
     data = r.json()
     if "error" in data:
-        return JSONResponse({"error": str(data["error"]), **turn}, status_code=502)
+        return JSONResponse({"error": str(data["error"])}, status_code=502)
     result = data["result"]
+    stored["ok"] = True
     msg = result.get("message") or result.get("task", {}).get("status", {}).get("message") or {}
     reply = "\n".join(p["text"] for p in msg.get("parts", []) if "text" in p) or json.dumps(result)
-    return JSONResponse({"reply": reply, **turn})
+    return JSONResponse({"reply": reply})
 
 
 # --- Try to break it: each attack runs from this server, then shows the refusal and the gateway's record of it
@@ -403,6 +547,8 @@ ol{list-style:none;margin:0;padding:0}li{border-left:4px solid var(--line);paddi
 li.Larkspur{border-left-color:var(--a)}li.Hollybrook{border-left-color:var(--b)}
 .org{font-size:12px;font-weight:600;letter-spacing:.02em}.Larkspur .org{color:var(--a)}.Hollybrook .org{color:var(--b)}
 .mark{font-weight:700}.yes{color:var(--ok)}.no{color:var(--bad)}.t{font-weight:600}
+.story{margin:0 0 4px}.busy::before{content:'';display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;background:var(--brand);animation:pulse 1.2s ease-in-out infinite}@keyframes pulse{50%{opacity:.2}}@media (prefers-reduced-motion:reduce){.busy::before{animation:none}}
+details.steps>summary{font-size:13px;margin:8px 0}
 details summary{cursor:pointer;color:var(--muted);font-size:12px}pre{font-size:11px;overflow:auto;max-height:16rem;background:var(--paper);padding:8px;border-radius:6px}
 .wire summary{font-size:18px;font-weight:600;color:var(--fg)}.wire figure{margin:12px 0 0}.wire svg{width:100%;height:auto;color:var(--fg);display:block}
 .wire .box{fill:var(--paper);stroke:currentColor;stroke-width:1.2}.wire .la{stroke:var(--a);stroke-width:2}.wire .hb{stroke:var(--b);stroke-width:2}
@@ -514,21 +660,51 @@ function renderSteps(list,steps){
   const head=el('div');head.append(el('span','mark '+(s.ok?'yes':'no'),s.ok?'✓ ':'✗ '),el('span','org',s.org+' gateway · '+s.time+'  '),el('span','t',s.title+(s.count?' ×'+s.count:'')));
   const d=el('details');d.append(el('summary',null,'raw audit event'),el('pre',null,JSON.stringify(s.raw,null,2)));
   li.append(head,el('div',null,s.text),d);list.appendChild(li)}}
-async function loadTurn(box,turn,tries){
- const r=await fetch('trace?turn='+turn.turn),d=await r.json();box.querySelector('ol')?.remove();box.querySelector('.empty')?.remove();
- if(d.error){box.appendChild(el('p','err',d.error));return}
- const ol=el('ol');renderSteps(ol,d.steps);box.appendChild(ol);
- if(!d.steps.length)box.appendChild(el('p','muted empty','No gateway events yet.'));
- if(tries>0)setTimeout(()=>loadTurn(box,turn,tries-1),2500)}  // audit writes can trail the reply
+async function fetchSteps(box,id){
+ const r=await fetch('trace?turn='+id),d=await r.json();if(d.error)throw new Error(d.error);
+ const key=JSON.stringify(d.steps);if(box.seen===key||!d.steps.length)return;box.seen=key;box.doing=d.steps.at(-1).doing;  // unchanged: leave any opened event open
+ const ol=el('ol');renderSteps(ol,d.steps);box.querySelector('ol')?.remove();box.querySelector('.steps').append(ol)}
+const nap=ms=>new Promise(r=>setTimeout(r,ms));
+async function watch(box,id,state,say){  // while the front desk works: a failed read just tries again
+ while(!state.over){await nap(700);if(state.over)return;
+  try{await fetchSteps(box,id);const now=box.doing;if(now&&!state.over)say(now)}catch(err){}}}
+async function settle(box,id,ok){
+ try{await fetchSteps(box,id)}
+ catch(err){box.querySelector('.story').remove();box.append(el('p','err',''+err));return}
+ if(ok)loadStory(box,id);else box.querySelector('.story').remove();
+ await nap(2500);try{await fetchSteps(box,id)}catch(err){}  // in case an audit write trailed the reply
+ if(!box.seen)box.querySelector('.steps').append(el('p','muted','No gateway events found.'))}
+async function loadStory(box,id){  // the model writes in bursts: show its text at a steady reading pace
+ const p=box.querySelector('.story'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+ let text='',over=false,done=false,shown=0;
+ const reading=(async()=>{try{const r=await fetch('summary?turn='+id);
+  if(r.status===200){const rd=r.body.getReader(),dec=new TextDecoder();
+   for(let c;!(c=await rd.read()).done;)text+=dec.decode(c.value,{stream:true});
+   done=text.endsWith('\\0')}}catch(err){}over=true})();
+ p.setAttribute('aria-busy','true');
+ while(!over||(done&&shown<text.length-1)){
+  const last=performance.now();await nap(40);
+  const ready=text.replace('\\0','');if(!ready)continue;
+  if(p.className!=='story'){p.className='story';box.querySelector('.steps').open=false}
+  shown=still&&!over?0:still?ready.length:Math.min(ready.length,shown+(performance.now()-last)*.2);  // 200 characters a second
+  p.textContent=ready.slice(0,Math.ceil(shown));if(over&&!done)break}
+ await reading;
+ if(done){p.removeAttribute('aria-busy');p.after(el('p','muted','Written by an AI model from the audit steps below.'))}
+ else{p.remove();box.querySelector('.steps').open=true}}
 function show(me,box){hood.replaceChildren(box);log.querySelectorAll('.me').forEach(p=>p.classList.toggle('sel',p===me))}
 f.onsubmit=async e=>{e.preventDefault();const text=t.value;t.value='';const me=add('me','You: '+text);
- const wait=add('muted','Front desk is working…');f.querySelector('button').disabled=true;
- try{const r=await fetch('send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
+ const wait=add('muted busy','Sending your message to Larkspur’s gateway…');f.querySelector('button').disabled=true;
+ const id=crypto.randomUUID().replaceAll('-',''),state={over:false},box=el('div','turn'),steps=el('details','steps'),p=el('p','muted story busy','Sending your message to Larkspur’s gateway…');
+ p.setAttribute('aria-live','polite');steps.open=true;steps.append(el('summary',null,'Audit steps'));box.append(el('p',null,'“'+text+'”'),p,steps);
+ show(me,box);me.title='Show this message in Under the hood';me.onclick=()=>show(me,box);
+ const watching=watch(box,id,state,x=>{wait.textContent=x;p.textContent=x});let ok=false;
+ try{const r=await fetch('send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,turn:id})});
   const d=await r.json();if(r.status===401){location='login';return}
-  wait.remove();add(d.error?'err':'desk',d.error?('Error: '+d.error):('Front desk: '+d.reply));
-  const box=el('div','turn');box.append(el('p',null,'“'+text+'”'),el('p','muted','gateway trace '+(d.trace_id||'not returned (found from the audit log)')));
-  show(me,box);me.title='Show this message in Under the hood';me.onclick=()=>show(me,box);if(d.turn)loadTurn(box,d,1)}
- catch(err){wait.remove();add('err','Error: '+err)}finally{f.querySelector('button').disabled=false;t.focus()}};
+  ok=!d.error;add(ok?'desk':'err',ok?'Front desk: '+d.reply:'Error: '+d.error)}
+ catch(err){add('err','Error: '+err)}
+ finally{state.over=true;wait.remove();f.querySelector('button').disabled=false;t.focus()}
+ p.textContent=ok?'Writing a summary…':'Reading the rest of the audit logs…';
+ watching.then(()=>settle(box,id,ok))};
 document.querySelectorAll('.ex').forEach(b=>b.onclick=()=>{if(f.querySelector('button').disabled)return;t.value=b.textContent;f.requestSubmit()});
 $('attacks').onclick=async e=>{const b=e.target.closest('button');if(!b)return;b.disabled=true;
  const box=el('div','turn');box.append(el('p',null,b.textContent),el('p','muted','running…'));broken.replaceChildren(box);
@@ -557,7 +733,7 @@ async def home(request: Request):
 
 app = Starlette(routes=[
     Route("/", home), Route("/login", login), Route("/callback", callback), Route("/logout", logout),
-    Route("/whoami", whoami), Route("/send", send, methods=["POST"]), Route("/trace", trace_view),
+    Route("/whoami", whoami), Route("/send", send, methods=["POST"]), Route("/trace", trace_view), Route("/summary", summary_view),
     Route("/break/{kind}", attack, methods=["POST"]),
     Route("/healthz", lambda request: PlainTextResponse("ok")),
 ])
@@ -582,6 +758,18 @@ def check() -> None:
     assert s[0]["ok"] and "sub abc" in s[0]["text"] and not s[1]["ok"] and "not Larkspur" in s[1]["text"]
     mcp = {"channel_name": "Larkspur Booking MCP", "event": {"policy_decision": {"decision": "allow", "policy_definition_id": "larkspur-audit-allow"}}}
     assert [x["title"] for x in steps([dict(mcp, gateway="A", event_id=str(i), timestamp=f"T{i}") for i in range(4)])] == ["Larkspur Booking MCP: 4 requests admitted"]
+    vp = lambda gw, i, detail: {"gateway": gw, "event_id": f"{i}{gw}", "timestamp": f"T{i:02}", "event": "vp_injected", "detail": detail, "channel_name": "x"}
+    allow = lambda gw, i, channel: {"gateway": gw, "event_id": f"{i}{gw}", "timestamp": f"T{i:02}", "channel_name": channel, "event": {"policy_decision": {"decision": "allow"}}}
+    leg = lambda i: [vp("A", i, "transit_point"), vp("B", i + 1, "request_path_fabric_received"), allow("B", i + 2, "Hollybrook Pharmacy"),
+                     allow("B", i + 3, "Hollybrook Stock MCP"), allow("B", i + 4, "Hollybrook Stock MCP"), vp("B", i + 5, "response_path_fabric_backend_agent")]
+    start = [vp("A", 0, "request_path"), allow("A", 1, "Larkspur Booking MCP")]
+    f = facts(start + leg(10) + leg(20) + [allow("A", 30, "Larkspur Booking MCP")])
+    assert len(f) == 4 and f[2].startswith("These 5 notes happened 2 times") and f[3].endswith("again, with the same checks.") and "Booking MCP" in f[3], f
+    assert len(facts(start + leg(10))) == 7
+    assert facts(start + [allow("B", 5, "Hollybrook Stock MCP")]) == facts(start)  # someone else's stock call
+    assert prompt_for(facts(start)) == SUMMARY_PROMPT and all(rule in prompt_for(f) for rule in REPEATS.values())
+    denied = {**allow("B", 5, "Hollybrook Pharmacy"), "event": {"policy_decision": {"decision": "deny"}}}
+    assert facts(start + [denied]) == [] and facts(leg(10)) == []  # refused, or no sign-in seen: no summary
     print("check ok")
 
 

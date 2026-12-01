@@ -35,7 +35,8 @@ and whether to allow it, without trusting the caller's word. Each hop answers pa
 Only the minimum crosses: Hollybrook gets the receptionist's opaque ID. The front desk is told to send the
 item, date and clinic, and never the patient's name.
 
-The [reception page](larkspur/reception.py) shows these steps from both gateways' audit logs, and has
+The [reception page](larkspur/reception.py) shows these steps from both gateways' audit logs, with a
+paragraph a model writes from them for each answered message (ids and message text are not sent), and has
 three "try to break it" buttons: call the pharmacy without Larkspur's gateway, call the booking surface
 without its key, and go around the gateway to the server itself. Each should be refused.
 
