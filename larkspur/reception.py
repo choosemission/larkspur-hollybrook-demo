@@ -391,7 +391,7 @@ SIGNED_OUT = HEAD.replace("__TITLE__", "Larkspur Health · Staff sign-in") + """
 PAGE = HEAD.replace("__TITLE__", "Larkspur Health · Reception") + """
 main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:20px;align-items:start;margin:20px 0}
 @media (max-width:52rem){main{grid-template-columns:minmax(0,1fr)}}
-#log{display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:16px;min-height:18rem;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card)}
+#log{display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:16px;min-height:18rem;max-height:max(18rem,42vh);overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card)}
 #log:empty::before{content:'Your conversation appears here.';color:var(--muted);margin:auto}
 #log p{margin:0;max-width:88%}
 #log .me,#log .desk{padding:10px 14px;border-radius:14px}
@@ -426,10 +426,10 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px}pre{font-size:1
 <section class="panel"><h2>Front desk chat</h2>
 <p class="muted">You are Larkspur Health's receptionist. Click an example to send it:</p>
 <div class="examples">
-<button type="button" class="ex">Book Test Patient with Dr. Erik Lindqvist next week for a flu vaccine.</button>
-<button type="button" class="ex">Book Test Patient with Dr. Erik Lindqvist next week for a yellow fever vaccine.</button>
+<button type="button" class="ex">Book a flu vaccine with Dr. Erik Lindqvist next week.</button>
+<button type="button" class="ex">Book a yellow fever vaccine with Dr. Erik Lindqvist next week.</button>
 </div>
-<div id="log" aria-live="polite"></div>
+<div id="log" role="log" aria-label="Conversation" tabindex="0"></div>
 <form id="f"><label for="t" hidden>Message</label><input id="t" autocomplete="off" placeholder="Or type your own…" required><button class="primary">Send</button></form>
 </section>
 <section class="panel"><h2>Under the hood</h2>
@@ -508,7 +508,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px}pre{font-size:1
 <script>
 const $=id=>document.getElementById(id),log=$('log'),f=$('f'),t=$('t'),hood=$('hood'),broken=$('broken');
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
-function add(cls,text){return log.appendChild(el('p',cls,text))}
+function add(cls,text){const p=log.appendChild(el('p',cls,text));log.scrollTop=log.scrollHeight;return p}
 function renderSteps(list,steps){
  for(const s of steps){const li=el('li',s.org);
   const head=el('div');head.append(el('span','mark '+(s.ok?'yes':'no'),s.ok?'✓ ':'✗ '),el('span','org',s.org+' gateway · '+s.time+'  '),el('span','t',s.title+(s.count?' ×'+s.count:'')));
@@ -545,6 +545,9 @@ async def home(request: Request):
     s = signed_in(request)
     if not s:
         return HTMLResponse(SIGNED_OUT)
+    # A page load shows an empty chat, so start a conversation the agent has no memory of either.
+    # ponytail: one conversation per sign-in, so loading a second tab also resets the first's.
+    s["context_id"] = uuid.uuid4().hex
     c = claims(s["token"])
     who = c.get("preferred_username") or c.get("sub", "signed in")
     buttons = "".join(f'<button data-kind="{k}">{a["label"]}</button>' for k, a in ATTACKS.items())
