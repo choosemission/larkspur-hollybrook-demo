@@ -14,7 +14,8 @@ Environment:
   BOOKING_SERVER_URL  the booking server's own URL, for the back-door break-it (point-surfaces.sh sets it)
   RECEPTION_PORT   default 8003
   RECEPTION_BASE_URL  default http://localhost:<port>; the IdP redirect URI is <base>/callback
-  AUDIT_A_URL/TOKEN, AUDIT_B_URL/TOKEN  gateway URLs + audit.view-only tokens (the "Under the hood" panel)
+  AUDIT_A_URL/TOKEN, AUDIT_B_URL/TOKEN  gateway URLs + audit.view-only tokens (the "Under the hood" panel);
+                   optional: without all four the panel is hidden, and you read each gateway's own audit log instead
   OPENAI_BASE_URL, OPENAI_API_KEY, MODEL  the model that writes the panel's summary; without a key the panel shows steps only
 """
 
@@ -136,6 +137,7 @@ GATEWAYS = {
     "B": {"org": "Hollybrook", "url": os.environ.get("AUDIT_B_URL", "").rstrip("/"), "token": os.environ.get("AUDIT_B_TOKEN", "")},
 }
 MCP_CHANNELS = {"A": "Larkspur Booking MCP", "B": "Hollybrook Stock MCP"}
+HOOD = all(g["url"] and g["token"] for g in GATEWAYS.values())  # either gateway unreadable: the page hides the panel
 NOISE = {"identity_binding_failed"}  # logged on every A call with no agent-identity extension; not a failure
 
 
@@ -471,8 +473,8 @@ async def attack(request: Request):
         status, answer = r.status_code, r.text[:300]
     except (httpx2.HTTPError, StopIteration, KeyError) as e:
         return JSONResponse({"error": f"attack could not run: {e!r}"}, status_code=502)
-    found = []
-    if a["gateway"]:
+    found, readable = [], bool(a["gateway"] and GATEWAYS[a["gateway"]]["token"])
+    if readable:
         for _ in range(4):  # the audit write can trail the response by a moment
             await asyncio.sleep(1)
             found = [e for e in await audit(a["gateway"], filter=a["channel"])
@@ -480,7 +482,8 @@ async def attack(request: Request):
             if found:
                 break
     return JSONResponse({"label": a["label"], "status": status, "answer": answer, "steps": steps(found),
-                         "note": a["none"] or ("" if found else "The gateway refused it but wrote no audit event for it.")})
+                         "note": a["none"] or ("" if found else "The gateway refused it but wrote no audit event for it." if readable
+                                              else "This page has no audit token for that gateway: find the refusal in the gateway's own audit log.")})
 
 
 # The Lab's own strip along the bottom edge and the "fictional" line above it, as on Fernhill Bank's pages
@@ -562,6 +565,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px}pre{font-size:1
 .examples,.attacks{display:flex;flex-direction:column;gap:8px;margin:10px 0 14px}.examples button,.attacks button{text-align:left}
 .ex{background:var(--tint);border-color:transparent}
 .sub{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+.nohood .hoodonly{display:none}.nohood #log .me.sel{box-shadow:none}.nohood .sub{border-top:0;margin-top:0;padding-top:0}
 </style></head><body>
 <header class="site"><div class="in">""" + BRAND + """<span class="who">Signed in as <b>__WHO__</b><a href="logout">Sign out</a></span></div></header>
 <div class="in page">
@@ -578,9 +582,9 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px}pre{font-size:1
 <div id="log" role="log" aria-label="Conversation" tabindex="0"></div>
 <form id="f"><label for="t" hidden>Message</label><input id="t" autocomplete="off" placeholder="Or type your own…" required><button class="primary">Send</button></form>
 </section>
-<section class="panel"><h2>Under the hood</h2>
+<section class="panel"><div class="hoodonly"><h2>Under the hood</h2>
 <p class="muted">What Larkspur's and Hollybrook's gateways recorded for your latest message, from their audit logs. Click an earlier message of yours to see its trail.</p>
-<div id="hood"><p class="muted">Send a message to see the calls it made.</p></div>
+<div id="hood"><p class="muted">Send a message to see the calls it made.</p></div></div>
 <h2 class="sub">Try to break it</h2>
 <div class="attacks" id="attacks">__ATTACKS__</div>
 <div id="broken"></div>
@@ -696,7 +700,7 @@ f.onsubmit=async e=>{e.preventDefault();const text=t.value;t.value='';const me=a
  const wait=add('muted busy','Sending your message to Larkspur’s gateway…');f.querySelector('button').disabled=true;
  const id=crypto.randomUUID().replaceAll('-',''),state={over:false},box=el('div','turn'),steps=el('details','steps'),p=el('p','muted story busy','Sending your message to Larkspur’s gateway…');
  p.setAttribute('aria-live','polite');steps.open=true;steps.append(el('summary',null,'Audit steps'));box.append(el('p',null,'“'+text+'”'),p,steps);
- show(me,box);me.title='Show this message in Under the hood';me.onclick=()=>show(me,box);
+ show(me,box);if(!document.body.classList.contains('nohood')){me.title='Show this message in Under the hood';me.onclick=()=>show(me,box)}
  const watching=watch(box,id,state,x=>{wait.textContent=x;p.textContent=x});let ok=false;
  try{const r=await fetch('send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,turn:id})});
   const d=await r.json();if(r.status===401){location='login';return}
@@ -728,7 +732,8 @@ async def home(request: Request):
     who = c.get("preferred_username") or c.get("sub", "signed in")
     buttons = "".join(f'<button data-kind="{k}">{a["label"]}</button>' for k, a in ATTACKS.items())
     sub = str(c.get("sub", "")).replace("<", "&lt;")
-    return HTMLResponse(PAGE.replace("__WHO__", str(who).replace("<", "&lt;")).replace("__SUB__", sub).replace("__ATTACKS__", buttons))
+    page = PAGE if HOOD else PAGE.replace("<body>", '<body class="nohood">', 1)
+    return HTMLResponse(page.replace("__WHO__", str(who).replace("<", "&lt;")).replace("__SUB__", sub).replace("__ATTACKS__", buttons))
 
 
 app = Starlette(routes=[
@@ -770,6 +775,7 @@ def check() -> None:
     assert prompt_for(facts(start)) == SUMMARY_PROMPT and all(rule in prompt_for(f) for rule in REPEATS.values())
     denied = {**allow("B", 5, "Hollybrook Pharmacy"), "event": {"policy_decision": {"decision": "deny"}}}
     assert facts(start + [denied]) == [] and facts(leg(10)) == []  # refused, or no sign-in seen: no summary
+    assert PAGE.count("<body>") == 1 and 'class="hoodonly"' in PAGE  # what home() and the stylesheet hide the panel by
     print("check ok")
 
 
